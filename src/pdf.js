@@ -41,11 +41,14 @@
 
   /* Se recorre por codigo de caracter en vez de con una clase de la
      expresion regular: el rango de control no se puede escribir dentro
-     de un literal sin meter los caracteres de control en el fichero. */
+     de un literal sin meter los caracteres de control en el fichero.
+     Los tabuladores pasan a espacio para no fusionar palabras pegadas
+     desde hojas de cálculo o procesadores de texto. */
   function sinControl(t) {
     var r = "";
     for (var i = 0; i < t.length; i++) {
       var c = t.charCodeAt(i);
+      if (c === 9) { r += " "; continue; }
       if (c < 32 || c === 127) { continue; }
       r += t.charAt(i);
     }
@@ -86,7 +89,9 @@
     if (!global.fontkit) { throw new Error('No se ha podido cargar el soporte de fuentes Unicode (fontkit).'); }
     pdf.registerFontkit(global.fontkit);
     for (var i = 0; i < FUENTES.length; i++) {
-      var url = new URL(FUENTES[i][1], global.location.href).toString();
+      var url = (global.location && global.location.href)
+        ? new URL(FUENTES[i][1], global.location.href).toString()
+        : FUENTES[i][1];
       var respuesta = await fetch(url);
       if (!respuesta.ok) {
         throw new Error('No se ha podido cargar la fuente Unicode «' + FUENTES[i][1] + '».');
@@ -102,6 +107,7 @@
 
     var A4 = [595.28, 841.89];
     var MX = 62, MY = 62, ANCHO = A4[0] - MX * 2;
+    var ALTO_DIAGRAMA_MAX = A4[1] - MY * 2 - 96;
     var TINTA = L.rgb(0.08, 0.13, 0.12);
     var SUAVE = L.rgb(0.42, 0.48, 0.47);
     var TENUE = L.rgb(0.62, 0.68, 0.67);
@@ -113,6 +119,11 @@
     var BLANCO = L.rgb(1, 1, 1);
 
     var pagina, y;
+
+    function escalaDiagrama(esq) {
+      if (!esq || !esq.ancho) { return 1; }
+      return Math.min(1, ANCHO / esq.ancho, esq.alto > 0 ? ALTO_DIAGRAMA_MAX / esq.alto : 1);
+    }
 
     function partir(texto, fuente, tam, ancho) {
       var lineas = [];
@@ -126,10 +137,23 @@
         var linea = '';
         palabras.forEach(function (p) {
           /* Una palabra más ancha que la caja —una URL, un DOI— no se
-             puede colocar entera sin salirse del papel: se trocea. */
+             puede colocar entera sin salirse del papel: se trocea con
+             búsqueda binaria y respetando pares sustitutos UTF-16. */
           while (fuente.widthOfTextAtSize(p, tam) > ancho) {
-            var corte = p.length;
-            while (corte > 1 && fuente.widthOfTextAtSize(p.slice(0, corte), tam) > ancho) { corte--; }
+            var lo = 1, hi = p.length;
+            while (lo < hi) {
+              var mid = (lo + hi + 1) >> 1;
+              if (fuente.widthOfTextAtSize(p.slice(0, mid), tam) <= ancho) { lo = mid; }
+              else { hi = mid - 1; }
+            }
+            var corte = lo;
+            if (corte > 1 && corte < p.length) {
+              var cod = p.charCodeAt(corte - 1);
+              if (cod >= 0xD800 && cod <= 0xDBFF) { corte--; }
+            } else if (corte === 1 && p.length >= 2) {
+              var cod0 = p.charCodeAt(0);
+              if (cod0 >= 0xD800 && cod0 <= 0xDBFF) { corte = 2; }
+            }
             if (linea) { lineas.push(linea); linea = ''; }
             lineas.push(p.slice(0, corte));
             p = p.slice(corte);
@@ -151,6 +175,10 @@
       nuevaPagina: function () { pagina = pdf.addPage(A4); y = A4[1] - MY; },
       alto: function (texto, tam, fuente, ancho) {
         return partir(texto, fuente || reg, tam || 10.5, ancho || ANCHO).length * (tam || 10.5) * 1.42;
+      },
+      altoDiagrama: function (esq) {
+        if (!esq || !esq.nodos.length) { return 0; }
+        return esq.alto * escalaDiagrama(esq) + 22;
       },
       sitio: function (necesario) {
         if (y - necesario < MY + 30) { api.nuevaPagina(); }
@@ -260,7 +288,7 @@
          modelo crece hacia abajo y la del PDF hacia arriba. */
       diagrama: function (esq) {
         if (!esq.nodos.length) { return; }
-        var escala = Math.min(1, ANCHO / esq.ancho);
+        var escala = escalaDiagrama(esq);
         var alto = esq.alto * escala;
         api.espacio(6);
         api.sitio(alto + 16);
@@ -297,10 +325,11 @@
             borderWidth: 0.7, borderColor: TENUE });
 
           var t65 = tam(6.5), t75 = tam(7.5);
-          pagina.drawText(seguro(n.cod), { x: PX(n.x + 9), y: PY(n.y + 13),
+          var codT = seguro(n.cod);
+          pagina.drawText(codT, { x: PX(n.x + 9), y: PY(n.y + 13),
             size: t65, font: neg, color: L.rgb(0.78, 0.85, 0.83) });
           pagina.drawText(seguro(n.nombre),
-            { x: PX(n.x + 9) + reg.widthOfTextAtSize(seguro(n.cod), t65) + 5,
+            { x: PX(n.x + 9) + neg.widthOfTextAtSize(codT, t65) + 5,
               y: PY(n.y + 13), size: t75, font: neg, color: BLANCO });
           n.granoLineas.forEach(function (ln, k) {
             pagina.drawText(seguro(ln), { x: PX(n.x + 9), y: PY(n.y + 32 + k * 10),
@@ -355,6 +384,8 @@
   function estructuraEC(a, doc) {
     var esq = global.Modelo.esquema(doc);
     if (!esq.nodos.length) { return; }
+    /* Evita dejar el subtítulo huérfano al pie de una página antes del diagrama. */
+    a.sitio(42 + a.altoDiagrama(esq));
     a.sub('Estructura de los conjuntos tabulares');
     a.diagrama(esq);
     global.Modelo.tablasDelPlan(doc).forEach(function (e) {
@@ -424,6 +455,13 @@
         });
         if (!hay) { return a.campo('', '', { vacio: 'El plan no declara ningún conjunto de datos.' }); }
         if (!r.length) {
+          var declarados = d.dataset.filter(function (c) { return String(c.x_origen || '').trim(); }).length;
+          if (!declarados) {
+            return a.campo('', '', { vacio: '— sin declarar el origen de los conjuntos de datos —' });
+          }
+          if (declarados < d.dataset.length) {
+            return a.parrafo('No se declara reutilización de datos preexistentes en los conjuntos con origen indicado (quedan conjuntos sin declarar su origen).');
+          }
           return a.parrafo('El proyecto no reutiliza datos preexistentes: todos los conjuntos se recogen de nuevo o se derivan de los recogidos.');
         }
         r.forEach(function (c) {
@@ -477,6 +515,7 @@
             a.campo('', '', { vacio: '— falta el motivo de la restricción, y es lo que el formulario pide separar entre razones legales y decisión propia —' });
           }
         }
+        a.campo('Declaración de disponibilidad prevista', x.x_disponibilidad, { omitirVacio: true });
       },
       ac5: texto(x.x_embargo, '— no se declara embargo alguno —'),
       ac6: fijo('Sí. Los conjuntos abiertos quedan accesibles por el protocolo normalizado del repositorio, libre y gratuito. Los de acceso controlado se obtienen por el procedimiento de solicitud descrito a continuación, sin que ello altere el protocolo de acceso a los metadatos, que es el mismo y abierto.'),
@@ -522,26 +561,34 @@
       ru6: fijo('Los resultados distintos de los datos figuran en «Otros resultados de investigación»; la asignación de recursos, en «Asignación de recursos»; la seguridad, en «Seguridad de los datos»; y las cuestiones éticas y legales, en «Aspectos éticos».'),
 
       /* --- Otros resultados de investigación ------------------------------------- */
-      or1: campos([
-        ['Software y código de análisis', x.x_software],
-        ['Protocolos y procedimientos', x.x_protocolos],
-        ['Materiales y otros resultados físicos', x.x_materiales],
-        ['Muestras biológicas', muestrasHay
+      or1: function () {
+        a.campo('Software y código de análisis', x.x_software);
+        a.campo('Protocolos y procedimientos', x.x_protocolos);
+        a.campo('Materiales y otros resultados físicos', x.x_materiales);
+        a.campo('Muestras biológicas', muestrasHay
           ? [x.x_muestras_tipos, x.x_muestras_lugar].filter(Boolean).join(' ')
           : (x.x_muestras_hay === 'no' ? 'El proyecto no maneja muestras biológicas.' : ''),
-          '— falta declarar si el proyecto maneja muestras biológicas —']
-      ]),
+          { vacio: '— falta declarar si el proyecto maneja muestras biológicas —' });
+        if (muestrasHay) {
+          a.campo('Qué ampara la obtención y el uso de las muestras', x.x_muestras_consentimiento);
+          a.campo('Quién custodia el vínculo entre la muestra y el dato', x.x_muestras_vinculo);
+        }
+      },
       or2: campos([
         ['Dónde se depositarán', x.x_otros_deposito],
         ['Con qué licencia', x.x_otros_licencia],
-        ['Destino de las muestras al terminar', muestrasHay ? x.x_muestras_destino : 'No procede.']
+        ['Destino de las muestras al terminar',
+          muestrasHay ? x.x_muestras_destino : (x.x_muestras_hay === 'no' ? 'No procede.' : ''),
+          '— falta declarar si el proyecto maneja muestras biológicas —']
       ]),
 
       /* --- Asignación de recursos ------------------------------------ */
       re1: texto(x.x_coste),
       re2: texto(x.x_cobertura),
       re3: function () {
-        a.campo('Responsable del plan', [d.contact.name, d.contact.mbox].filter(Boolean).join(' · '));
+        var orcid = d.contact.contact_id && String(d.contact.contact_id.identifier || '').trim();
+        a.campo('Responsable del plan',
+          [d.contact.name, d.contact.mbox, orcid ? 'ORCID ' + orcid : ''].filter(Boolean).join(' · '));
         a.campo('Reparto de tareas', x.x_reparto);
         a.campo('Si alguien deja el proyecto', x.x_relevo);
         porConjunto('x_responsable', '— sin responsable nombrado por conjunto —')();
@@ -582,6 +629,11 @@
               return [c.dataset_id.identifier, c.title || 'sin nombre',
                 etiqueta(M.IDENTIFICABILIDAD, c.x_identificabilidad) || '—'];
             }), [8, 42, 50]);
+          d.dataset.forEach(function (c) {
+            if (String(c.x_intrinseca || '').trim()) {
+              a.campo('Identificabilidad intrínseca · ' + c.dataset_id.identifier + ' · ' + (c.title || 'sin nombre'), c.x_intrinseca);
+            }
+          });
           porConjunto('x_seudonimizacion', '— sin declarar la custodia de la clave —')();
         }
         a.campo('Evaluación de impacto en protección de datos', etiqueta(M.EIPD, x.x_eipd));
@@ -590,7 +642,17 @@
       },
       et2: function () {
         a.campo('Qué cubre el consentimiento y qué no', x.x_consentimiento);
-        porConjunto('x_alcance', '— sin declarar el alcance del permiso por conjunto —')();
+        var conBase = d.dataset.filter(function (c) { return c.x_base_legal && c.x_base_legal !== 'no-personal'; });
+        if (!hay || !conBase.length) { return; }
+        var algo = false;
+        conBase.forEach(function (c) {
+          if (!String(c.x_alcance || '').trim()) { return; }
+          algo = true;
+          a.campo(c.dataset_id.identifier + ' · ' + (c.title || 'sin nombre'), c.x_alcance);
+        });
+        if (!algo) {
+          a.campo('', '', { vacio: '— sin declarar el alcance del permiso por conjunto —' });
+        }
       },
 
       /* --- Otras cuestiones ------------------------------------------------ */
@@ -615,7 +677,10 @@
       ' · ' + (x.estado === 'cerrada' ? 'versión cerrada' : 'borrador'),
       { tam: 11, color: a.SUAVE });
     a.espacio(6);
-    a.escribir([d.project[0].funding[0].name, d.dmp_id.identifier, x.institucion]
+    var fu = d.project[0] && d.project[0].funding && d.project[0].funding[0];
+    var estFin = fu && fu.funding_status ? etiqueta(global.Modelo.ESTADO_FINANCIACION, fu.funding_status) : '';
+    var finT = fu && fu.name ? (estFin ? fu.name + ' (' + estFin + ')' : fu.name) : estFin;
+    a.escribir([finT, d.dmp_id.identifier, x.institucion]
       .filter(Boolean).join('  ·  '), { tam: 10, color: a.SUAVE });
     a.espacio(14);
     a.regla();
@@ -675,18 +740,96 @@
     return await pdf.save({ useObjectStreams: false });
   }
 
-  /* Lee el JSON de vuelta desde los bytes del PDF. Se decodifica como
-     latin-1 a propósito: así cada byte es un carácter y las posiciones
-     de las marcas no se desplazan. */
-  function importar(buffer) {
-    var texto = new TextDecoder('latin1').decode(new Uint8Array(buffer));
+  function extraerMarcado(texto) {
     var i = texto.indexOf(MARCA_INI);
-    var j = texto.indexOf(MARCA_FIN, i + 1);
-    if (i === -1 || j === -1) {
-      throw new Error('Este PDF no lleva dentro ningún plan. Solo se pueden reabrir los PDF que haya generado este editor.');
-    }
+    var j = i === -1 ? -1 : texto.indexOf(MARCA_FIN, i + MARCA_INI.length);
+    if (i === -1 || j === -1) { return null; }
     var b64 = texto.slice(i + MARCA_INI.length, j).replace(/\s+/g, '');
     return global.Modelo.desdeJSON(deBase64(b64));
+  }
+
+  function extraerAdjunto(pdfDoc, L) {
+    var names = pdfDoc.catalog.lookupMaybe(L.PDFName.of('Names'), L.PDFDict);
+    var efTree = names && names.lookupMaybe(L.PDFName.of('EmbeddedFiles'), L.PDFDict);
+    if (!efTree) { return null; }
+    var entradas = [];
+    function recorrer(nodo) {
+      if (!nodo || typeof nodo.lookupMaybe !== 'function') { return; }
+      var arr = nodo.lookupMaybe(L.PDFName.of('Names'), L.PDFArray);
+      if (arr) {
+        for (var k = 0; k + 1 < arr.size(); k += 2) {
+          var nomObj = pdfDoc.context.lookup(arr.get(k));
+          var spec = pdfDoc.context.lookup(arr.get(k + 1));
+          var nom = nomObj && typeof nomObj.decodeText === 'function' ? nomObj.decodeText() : '';
+          entradas.push({ nom: nom, spec: spec });
+        }
+      }
+      var kids = nodo.lookupMaybe(L.PDFName.of('Kids'), L.PDFArray);
+      if (kids) {
+        for (var m = 0; m < kids.size(); m++) {
+          recorrer(pdfDoc.context.lookup(kids.get(m)));
+        }
+      }
+    }
+    recorrer(efTree);
+    for (var i = 0; i < entradas.length; i++) {
+      var spec = entradas[i].spec;
+      if (!spec || typeof spec.lookupMaybe !== 'function') { continue; }
+      var uf = spec.lookup(L.PDFName.of('UF')) || spec.lookup(L.PDFName.of('F'));
+      var fname = (uf && typeof uf.decodeText === 'function' ? uf.decodeText() : '') || entradas[i].nom;
+      if (fname !== 'plan-gestion-datos.json') { continue; }
+      var ef = spec.lookupMaybe(L.PDFName.of('EF'), L.PDFDict);
+      var stream = ef && (pdfDoc.context.lookup(ef.get(L.PDFName.of('UF'))) ||
+                          pdfDoc.context.lookup(ef.get(L.PDFName.of('F'))));
+      if (!stream) { continue; }
+      var bytes = (L.PDFRawStream && stream instanceof L.PDFRawStream)
+        ? L.decodePDFRawStream(stream).decode()
+        : (typeof stream.getContents === 'function' ? stream.getContents() : null);
+      if (!bytes) { continue; }
+      return global.Modelo.desdeJSON(new TextDecoder('utf-8').decode(bytes));
+    }
+    return null;
+  }
+
+  /* Lee el JSON de vuelta desde los bytes del PDF. Primero inspecciona la
+     estructura real del PDF (soporta flujos de objetos comprimidos al
+     re-guardar o firmar fuera del editor, tanto en /Info /PGDPlan como en
+     el adjunto estándar plan-gestion-datos.json) y conserva el escaneo
+     directo como último respaldo para PDFs ya generados. */
+  async function importar(buffer) {
+    var bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+    var cabecera = new TextDecoder('latin1').decode(bytes.subarray(0, Math.min(1024, bytes.length)));
+    if (cabecera.indexOf('%PDF-') === -1) {
+      throw new Error('Este fichero no es un PDF válido.');
+    }
+
+    var L = global.PDFLib;
+    if (L && L.PDFDocument) {
+      try {
+        var pdfDoc = await L.PDFDocument.load(bytes, { ignoreEncryption: true });
+        var infoRef = pdfDoc.context.trailerInfo && pdfDoc.context.trailerInfo.Info;
+        if (infoRef) {
+          var info = pdfDoc.context.lookup(infoRef);
+          if (info && typeof info.get === 'function') {
+            var val = pdfDoc.context.lookup(info.get(L.PDFName.of('PGDPlan')));
+            if (val && typeof val.decodeText === 'function') {
+              var desdeInfo = extraerMarcado(val.decodeText());
+              if (desdeInfo) { return desdeInfo; }
+            }
+          }
+        }
+        var desdeAdjunto = extraerAdjunto(pdfDoc, L);
+        if (desdeAdjunto) { return desdeAdjunto; }
+      } catch (e) {
+        /* Si el lector estructural falla sobre un PDF dañado pero válido,
+           intentamos aún el respaldo por marcas sin comprimir. */
+      }
+    }
+
+    var texto = new TextDecoder('latin1').decode(bytes);
+    var respaldo = extraerMarcado(texto);
+    if (respaldo) { return respaldo; }
+    throw new Error('Este PDF no lleva dentro ningún plan. Solo se pueden reabrir los PDF que haya generado este editor.');
   }
 
   global.PDF = {

@@ -14,7 +14,12 @@
   var ESQUEMA = 'https://github.com/RDA-DMP-Common/RDA-DMP-Common-Standard';
 
   function hoy() {
-    return new Date().toISOString().slice(0, 10);
+    var d = new Date();
+    var m = String(d.getMonth() + 1);
+    var dia = String(d.getDate());
+    return d.getFullYear() + '-' +
+      (m.length < 2 ? '0' + m : m) + '-' +
+      (dia.length < 2 ? '0' + dia : dia);
   }
 
   /* Los tres valores que admite el estándar donde pregunta por datos
@@ -309,7 +314,7 @@
      tabla de sujetos al final, que es donde todo el mundo la busca. */
   function esquema(doc) {
     var lista = tablasDelPlan(doc);
-    var porId = {};
+    var porId = Object.create(null);
     lista.forEach(function (e) { porId[e.tabla.id] = e; });
 
     function salto(id, visto) {
@@ -321,9 +326,9 @@
       return 1 + salto(con, visto);
     }
 
-    var nivel = {}, maxNivel = 0;
+    var nivel = Object.create(null), maxNivel = 0;
     lista.forEach(function (e) {
-      nivel[e.tabla.id] = salto(e.tabla.id, {});
+      nivel[e.tabla.id] = salto(e.tabla.id, Object.create(null));
       maxNivel = Math.max(maxNivel, nivel[e.tabla.id]);
     });
 
@@ -338,19 +343,20 @@
       if (c) { altoMax = Math.max(altoMax, c.length * CAJA.alto + (c.length - 1) * CAJA.huecoY); }
     });
 
-    var nodos = [], porNodo = {};
+    var nodos = [], porNodo = Object.create(null);
     columnas.forEach(function (c, i) {
       if (!c) { return; }
       var alto = c.length * CAJA.alto + (c.length - 1) * CAJA.huecoY;
       var y0 = (altoMax - alto) / 2;
       c.forEach(function (e, k) {
+        var nomTabla = String(e.tabla.nombre || '').trim() || 'sin nombre';
         var n = {
           id: e.tabla.id,
           cod: e.cod,
           /* Se recorta aquí y no en cada pintor: si lo decidiera cada
              uno, la pantalla y el PDF mostrarían nombres distintos. */
-          nombre: partirCorto(e.tabla.nombre || 'sin nombre', 17, 1)[0],
-          nombreCompleto: e.tabla.nombre || 'sin nombre',
+          nombre: partirCorto(nomTabla, 17, 1)[0] || 'sin nombre',
+          nombreCompleto: nomTabla,
           grano: e.tabla.grano || '',
           granoLineas: String(e.tabla.grano || '').trim()
             ? partirCorto('una fila = ' + e.tabla.grano, 30, 2)
@@ -541,7 +547,7 @@
       conjunto: [
         { k: 'x_base_legal', req: 'obligatorio', et: 'Base que habilita el tratamiento', tipo: 'select', opciones: 'BASE_LEGAL',
           ayuda: 'En datos de salud hacen falta dos habilitaciones a la vez y no una: la del tratamiento y la que levanta la prohibición general sobre las categorías especiales. Un conjunto de origen asistencial no se ampara en el consentimiento del proyecto por el hecho de que el proyecto lo tenga.' },
-        { k: 'x_alcance', req: 'recomendado', et: 'Qué ampara ese permiso para este conjunto', tipo: 'textarea',
+        { k: 'x_alcance', si: { k: 'x_base_legal', no: 'no-personal' }, req: 'recomendado', et: 'Qué ampara ese permiso para este conjunto', tipo: 'textarea',
           ayuda: 'Hasta dónde llega: el análisis previsto, la conservación posterior, la cesión a terceros, la publicación. Es lo que después tiene que coincidir con el destino declarado en Compartición y publicación; si no coincide, uno de los dos apartados está prometiendo algo que no puede cumplir.' }
       ],
       columnas: [{ k: 'x_base_legal', et: 'Base legal', opciones: 'BASE_LEGAL' }]
@@ -662,7 +668,7 @@
      que no compromete a nada. Cada aviso dice a qué apartado pertenece,
      para mostrarlo donde se arregla y no en una lista suelta.         */
 
-  var VAGAS = /\b(adecuad|apropiad|pertinent|vigent|necesari|periódic|periodic|correspondient)[oa]s?\b/i;
+  var VAGAS = /\b((?:adecuad|apropiad|necesari|periódic|periodic)[oa]s?|(?:pertinent|vigent|correspondient)es?)\b/i;
 
   function comprobar(doc) {
     var avisos = [];
@@ -735,12 +741,6 @@
       /* Las comprobaciones que cruzan apartados son las que de verdad
          valen: cada apartado por separado puede parecer correcto y
          contradecir al de al lado. */
-      if (c.personal_data === 'yes' && !c.x_base_legal) {
-        avisos.push({
-          grave: false, seccion: 'legal', conjunto: id,
-          texto: id + ' contiene datos personales y no declara en qué se ampara su tratamiento. No todos los conjuntos se apoyan en la misma base.'
-        });
-      }
       if (c.x_base_legal === 'consentimiento' && c.x_origen === 'asistencial') {
         avisos.push({
           grave: false, seccion: 'legal', conjunto: id,
@@ -802,11 +802,13 @@
           texto: id + ' declara que no contiene datos personales, pero su nivel de identificabilidad dice que sigue habiendo una persona detrás de cada registro. Conviene revisar cuál de las dos respuestas es la buena.'
         });
       }
-      if (c.x_destino === 'open' && c.personal_data === 'yes' &&
-          c.x_identificabilidad && c.x_identificabilidad !== 'anonimo' && c.x_identificabilidad !== 'no-personal') {
+      var esPersonalOIdentificable =
+        (c.personal_data === 'yes' && c.x_identificabilidad !== 'anonimo' && c.x_identificabilidad !== 'no-personal') ||
+        (c.x_identificabilidad && c.x_identificabilidad !== 'anonimo' && c.x_identificabilidad !== 'no-personal');
+      if (c.x_destino === 'open' && esPersonalOIdentificable) {
         avisos.push({
           grave: true, seccion: 'comparticion', conjunto: id,
-          texto: id + ' se declara abierto y a la vez seudonimizado o identificable. Un conjunto que sigue siendo dato personal no puede publicarse en abierto: o se anonimiza de verdad, o el destino es acceso controlado.'
+          texto: id + ' se declara abierto y a la vez contiene datos personales, identificables o seudonimizados. Un conjunto que sigue siendo dato personal no puede publicarse en abierto: o se anonimiza de verdad, o el destino es acceso controlado.'
         });
       }
     });
@@ -828,8 +830,11 @@
           if (f.req !== 'obligatorio' || !campoVisible(f, c)) { return; }
           if (String(c[f.k] || '').trim()) { return; }
           var id = (c.dataset_id && c.dataset_id.identifier) || '?';
+          var texto = (f.k === 'x_base_legal' && c.personal_data === 'yes')
+            ? id + ' contiene datos personales y no declara en qué se ampara su tratamiento. No todos los conjuntos se apoyan en la misma base.'
+            : id + ': falta «' + f.et + '».';
           avisos.push({ grave: false, obligatorio: true, seccion: t, conjunto: id,
-            texto: id + ': falta «' + f.et + '».' });
+            texto: texto });
         });
       });
     });
@@ -869,6 +874,7 @@
         });
         d.dataset.forEach(function (c) {
           tema.conjunto.forEach(function (f) {
+            if (!campoVisible(f, c)) { return; }
             total++;
             if (String(c[f.k] || '').trim()) { hechos++; }
           });
@@ -884,28 +890,234 @@
     return JSON.stringify(doc, null, 2);
   }
 
+  var CLAVES_PROHIBIDAS = { __proto__: true, constructor: true, prototype: true };
+
+  function esObjetoPlano(v) {
+    return typeof v === 'object' && v !== null && !Array.isArray(v);
+  }
+
+  function cadenaSegura(v, defecto) {
+    if (typeof v === 'string') { return v; }
+    if (v === null || v === undefined) { return defecto === undefined ? '' : defecto; }
+    return String(v);
+  }
+
+  function normalizarProyecto(lista) {
+    var plantilla = documentoNuevo().dmp.project[0];
+    if (!Array.isArray(lista) || !lista.length) { return [plantilla]; }
+    return lista.map(function (p) {
+      var res = {
+        title: '', description: '', start: '', end: '',
+        funding: [{ name: '', grant_id: { type: 'other', identifier: '' }, funding_status: '' }]
+      };
+      if (!esObjetoPlano(p)) { return res; }
+      res.title = cadenaSegura(p.title);
+      res.description = cadenaSegura(p.description);
+      res.start = cadenaSegura(p.start);
+      res.end = cadenaSegura(p.end);
+      if (Array.isArray(p.funding) && p.funding.length) {
+        res.funding = p.funding.map(function (fu) {
+          var f = { name: '', grant_id: { type: 'other', identifier: '' }, funding_status: '' };
+          if (!esObjetoPlano(fu)) { return f; }
+          f.name = cadenaSegura(fu.name);
+          f.funding_status = cadenaSegura(fu.funding_status);
+          if (esObjetoPlano(fu.grant_id)) {
+            f.grant_id.type = cadenaSegura(fu.grant_id.type, 'other');
+            f.grant_id.identifier = cadenaSegura(fu.grant_id.identifier);
+          }
+          return f;
+        });
+      }
+      return res;
+    });
+  }
+
+  function normalizarTablas(lista, doc) {
+    if (!Array.isArray(lista)) { return []; }
+    return lista.filter(esObjetoPlano).map(function (t) {
+      var id = typeof t.id === 'string' && t.id.trim() ? t.id.trim() : siguienteIdTabla(doc);
+      var en = esObjetoPlano(t.enlace) ? t.enlace : {};
+      var cols = Array.isArray(t.columnas) ? t.columnas.filter(esObjetoPlano).map(function (col) {
+        return { n: cadenaSegura(col.n), tipo: cadenaSegura(col.tipo), d: cadenaSegura(col.d) };
+      }) : [];
+      return {
+        id: id,
+        nombre: cadenaSegura(t.nombre),
+        grano: cadenaSegura(t.grano),
+        clave: cadenaSegura(t.clave),
+        enlace: { con: cadenaSegura(en.con), por: cadenaSegura(en.por) },
+        columnas: cols
+      };
+    });
+  }
+
+  function normalizarConjunto(origen, doc) {
+    var defecto = {
+      dataset_id: { type: 'other', identifier: '' },
+      title: '',
+      description: '',
+      personal_data: 'unknown',
+      sensitive_data: 'unknown',
+      keyword: [],
+      x_origen: '',
+      x_sistema: '',
+      x_formato: '',
+      x_volumen: '',
+      x_identificabilidad: '',
+      x_intrinseca: '',
+      x_seudonimizacion: '',
+      data_quality_assurance: '',
+      x_responsable: '',
+      x_utilidad: '',
+      x_diccionario: '',
+      x_vocabularios: '',
+      x_tablas: [],
+      x_base_legal: '',
+      x_alcance: '',
+      x_emplazamiento: '',
+      x_administra: '',
+      x_respaldo: '',
+      x_plazo: '',
+      x_plazo_norma: '',
+      x_destino: '',
+      x_justificacion: '',
+      x_repositorio: '',
+      x_licencia: ''
+    };
+    if (!esObjetoPlano(origen)) {
+      defecto.dataset_id.identifier = siguienteId(doc);
+      return defecto;
+    }
+    Object.keys(origen).forEach(function (k) {
+      if (CLAVES_PROHIBIDAS[k] || !Object.prototype.hasOwnProperty.call(origen, k)) { return; }
+      var v = origen[k];
+      if (v === null || v === undefined) { return; }
+      if (k === 'dataset_id') {
+        if (esObjetoPlano(v)) {
+          defecto.dataset_id.type = cadenaSegura(v.type, 'other');
+          defecto.dataset_id.identifier = cadenaSegura(v.identifier);
+        }
+      } else if (k === 'keyword') {
+        if (Array.isArray(v)) {
+          defecto.keyword = v.map(function (s) { return cadenaSegura(s).trim(); }).filter(Boolean);
+        }
+      } else if (k === 'x_tablas') {
+        defecto.x_tablas = normalizarTablas(v, doc);
+      } else if (Object.prototype.hasOwnProperty.call(defecto, k)) {
+        defecto[k] = cadenaSegura(v);
+      } else {
+        defecto[k] = v;
+      }
+    });
+    if (!defecto.dataset_id.identifier.trim()) {
+      defecto.dataset_id.identifier = siguienteId(doc);
+    }
+    if (['yes', 'no', 'unknown'].indexOf(defecto.personal_data) < 0) { defecto.personal_data = 'unknown'; }
+    if (['yes', 'no', 'unknown'].indexOf(defecto.sensitive_data) < 0) { defecto.sensitive_data = 'unknown'; }
+    return defecto;
+  }
+
   /* Tolerante a propósito: acepta un documento de esta aplicación o un
      RDA pelado, y rellena lo que falte con los valores por defecto. */
   function desdeJSON(txt) {
     var leido = JSON.parse(txt);
     var base = documentoNuevo();
-    if (!leido || !leido.dmp) { throw new Error('El fichero no contiene un plan de gestión de datos.'); }
+    if (!esObjetoPlano(leido) || !esObjetoPlano(leido.dmp)) {
+      throw new Error('El fichero no contiene un plan de gestión de datos.');
+    }
+    if (leido.dmp.title !== undefined && leido.dmp.title !== null && typeof leido.dmp.title !== 'string') {
+      throw new Error('El fichero no tiene un formato de plan válido: el título debe ser texto.');
+    }
+    if (leido.x_pgd !== undefined && leido.x_pgd !== null && !esObjetoPlano(leido.x_pgd)) {
+      throw new Error('El fichero no tiene un formato de plan válido.');
+    }
+    if (leido.dmp.contact !== undefined && leido.dmp.contact !== null && !esObjetoPlano(leido.dmp.contact)) {
+      throw new Error('El fichero no tiene un formato de plan válido.');
+    }
 
     function funde(destino, origen) {
+      if (!esObjetoPlano(origen)) { return; }
       Object.keys(origen).forEach(function (k) {
+        if (CLAVES_PROHIBIDAS[k] || !Object.prototype.hasOwnProperty.call(origen, k)) { return; }
         var v = origen[k];
         if (v === null || v === undefined) { return; }
         if (Array.isArray(v)) { destino[k] = v; }
-        else if (typeof v === 'object' && typeof destino[k] === 'object' && destino[k] !== null && !Array.isArray(destino[k])) {
+        else if (esObjetoPlano(v) && esObjetoPlano(destino[k])) {
           funde(destino[k], v);
-        } else { destino[k] = v; }
+        } else if (!esObjetoPlano(destino[k])) {
+          destino[k] = v;
+        }
       });
     }
     funde(base, leido);
+
+    /* En documentos sellados por versiones anteriores conservamos las
+       claves exactas de dataset/project si ya están íntegras para no
+       invalidar su huella, validando aun así que los campos existen. */
+    var sellado = !!(base.x_pgd && base.x_pgd.sello);
     if (!Array.isArray(base.dmp.dataset)) { base.dmp.dataset = []; }
-    if (!Array.isArray(base.dmp.project) || !base.dmp.project.length) {
-      base.dmp.project = documentoNuevo().dmp.project;
+    if (!Array.isArray(base.x_pgd.x_claves_locales)) { base.x_pgd.x_claves_locales = []; }
+
+    var datasetsCompletos = sellado && base.dmp.dataset.every(function (c) {
+      return esObjetoPlano(c) && esObjetoPlano(c.dataset_id) &&
+        typeof c.dataset_id.identifier === 'string' &&
+        typeof c.title === 'string' && typeof c.description === 'string';
+    });
+    var proyectoCompleto = sellado && Array.isArray(base.dmp.project) && base.dmp.project.length &&
+      esObjetoPlano(base.dmp.project[0]) && Array.isArray(base.dmp.project[0].funding) &&
+      base.dmp.project[0].funding.length && esObjetoPlano(base.dmp.project[0].funding[0]);
+
+    if (!proyectoCompleto) {
+      base.dmp.project = normalizarProyecto(base.dmp.project);
     }
+
+    if (!datasetsCompletos) {
+      var maxCD0 = Number(base.x_pgd.x_ultimo_cd) || 0;
+      var maxT0 = Number(base.x_pgd.x_ultimo_t) || 0;
+      base.dmp.dataset.forEach(function (c) {
+        if (!esObjetoPlano(c)) { return; }
+        var mc = /^CD(\d+)$/.exec((esObjetoPlano(c.dataset_id) && c.dataset_id.identifier) || '');
+        if (mc) { maxCD0 = Math.max(maxCD0, parseInt(mc[1], 10)); }
+        if (Array.isArray(c.x_tablas)) {
+          c.x_tablas.forEach(function (t) {
+            var mt = /^T(\d+)$/.exec((esObjetoPlano(t) && t.id) || '');
+            if (mt) { maxT0 = Math.max(maxT0, parseInt(mt[1], 10)); }
+          });
+        }
+      });
+      base.x_pgd.x_ultimo_cd = maxCD0;
+      base.x_pgd.x_ultimo_t = maxT0;
+      base.dmp.dataset = base.dmp.dataset.map(function (c) {
+        return normalizarConjunto(c, base);
+      });
+    }
+
+    if (!sellado) {
+      var maxT = Number(base.x_pgd.x_ultimo_t) || 0;
+      base.dmp.dataset.forEach(function (c) {
+        (c.x_tablas || []).forEach(function (t) {
+          var mt = /^T(\d+)$/.exec(t.id || '');
+          if (mt) { maxT = Math.max(maxT, parseInt(mt[1], 10)); }
+        });
+      });
+      base.x_pgd.x_ultimo_t = maxT;
+    }
+
+    base.dmp.title = cadenaSegura(base.dmp.title);
+    base.dmp.description = cadenaSegura(base.dmp.description);
+    base.dmp.contact.name = cadenaSegura(base.dmp.contact.name);
+    base.dmp.contact.mbox = cadenaSegura(base.dmp.contact.mbox);
+    if (!esObjetoPlano(base.dmp.contact.contact_id)) {
+      base.dmp.contact.contact_id = { type: 'orcid', identifier: '' };
+    } else {
+      base.dmp.contact.contact_id.identifier = cadenaSegura(base.dmp.contact.contact_id.identifier);
+    }
+    if (!esObjetoPlano(base.dmp.dmp_id)) {
+      base.dmp.dmp_id = { type: 'other', identifier: '' };
+    } else {
+      base.dmp.dmp_id.identifier = cadenaSegura(base.dmp.dmp_id.identifier);
+    }
+    base.x_pgd.institucion = cadenaSegura(base.x_pgd.institucion);
     return base;
   }
 
@@ -915,7 +1127,10 @@
 
   function subirVersion(v, mayor) {
     var p = String(v || '1.0').split('.');
-    var a = parseInt(p[0], 10) || 1, b = parseInt(p[1], 10) || 0;
+    var a = parseInt(p[0], 10);
+    var b = parseInt(p[1], 10);
+    if (isNaN(a) || a < 0) { a = 1; }
+    if (isNaN(b) || b < 0) { b = 0; }
     return mayor ? (a + 1) + '.0' : a + '.' + (b + 1);
   }
 
@@ -986,7 +1201,9 @@
   }
 
   function selloCorrecto(doc) {
-    if (!doc.x_pgd.sello) { return null; }          // no venía sellado
+    if (!doc.x_pgd.sello) {
+      return doc.x_pgd.estado === 'cerrada' ? false : null;
+    }
     return doc.x_pgd.sello === huella(contenidoParaSello(doc));
   }
 
