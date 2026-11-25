@@ -9,6 +9,7 @@
   'use strict';
 
   var CLAVE = 'pgd-editor:borrador';
+  var CLAVE_CORRUPTO = 'pgd-editor:borrador-corrupto';
   var ABIERTOS = 'pgd-editor:niveles';
   var PLANES = 'pgd-editor:planes';
 
@@ -16,6 +17,7 @@
   var vista = { seccion: 'portada', conjunto: null };
   var niveles = { 1: true, 2: false, 3: false, 4: false, 5: false };
   var temporizador = null;
+  var avisoRecuperacion = null;
 
   var $ = function (s) { return document.querySelector(s); };
   function el(tag, clase, texto) {
@@ -26,17 +28,28 @@
   }
 
   /* --- acceso por ruta ---------------------------------------------- */
+  var CLAVES_PROHIBIDAS = { __proto__: true, constructor: true, prototype: true };
   function leer(obj, ruta) {
     return ruta.split('.').reduce(function (o, k) {
+      if (CLAVES_PROHIBIDAS[k]) { return undefined; }
       return (o === null || o === undefined) ? undefined : o[k];
     }, obj);
   }
   function escribir(obj, ruta, valor) {
     var p = ruta.split('.'), ult = p.pop();
-    var destino = p.reduce(function (o, k) {
-      if (o[k] === null || o[k] === undefined) { o[k] = /^\d+$/.test(k) ? [] : {}; }
-      return o[k];
-    }, obj);
+    if (CLAVES_PROHIBIDAS[ult]) { return; }
+    var destino = obj;
+    for (var i = 0; i < p.length; i++) {
+      var k = p[i];
+      if (CLAVES_PROHIBIDAS[k]) { return; }
+      var sig = i + 1 < p.length ? p[i + 1] : ult;
+      var necesitaArray = /^\d+$/.test(sig);
+      if (destino[k] === null || destino[k] === undefined || typeof destino[k] !== 'object' ||
+          (necesitaArray && !Array.isArray(destino[k]))) {
+        destino[k] = necesitaArray ? [] : {};
+      }
+      destino = destino[k];
+    }
     destino[ult] = valor;
   }
 
@@ -56,6 +69,13 @@
     return valores.length ? JSON.stringify(valores) : null;
   }
 
+  function leerPlanesLocales() {
+    try {
+      var parsed = JSON.parse(localStorage.getItem(PLANES) || '{}');
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch (e) { return {}; }
+  }
+
   function guardarBorrador() {
     /* Un guardado explícito cancela el aplazado: si no, el temporizador
        viejo volvería a escribir el documento anterior. */
@@ -68,9 +88,11 @@
       }
       var serializado = Modelo.aJSON(doc);
       localStorage.setItem(CLAVE, serializado);
-      localStorage.setItem(ABIERTOS, JSON.stringify(niveles));
+      try {
+        localStorage.setItem(ABIERTOS, JSON.stringify(niveles));
+      } catch (eNiv) { /* preferencia visual secundaria */ }
       if (doc.x_pgd.x_claves_locales.length) {
-        var planes = JSON.parse(localStorage.getItem(PLANES) || '{}');
+        var planes = leerPlanesLocales();
         doc.x_pgd.x_claves_locales.forEach(function (alias) { planes[alias] = serializado; });
         localStorage.setItem(PLANES, JSON.stringify(planes));
       }
@@ -84,10 +106,31 @@
   function recuperarBorrador() {
     try {
       var n = localStorage.getItem(ABIERTOS);
-      if (n) { niveles = JSON.parse(n); }
-      var t = localStorage.getItem(CLAVE);
-      return t ? Modelo.desdeJSON(t) : null;
-    } catch (e) { return null; }
+      if (n) {
+        var parsedN = JSON.parse(n);
+        if (parsedN && typeof parsedN === 'object' && !Array.isArray(parsedN)) {
+          niveles = parsedN;
+        }
+      }
+    } catch (e) { /* un estado visual corrupto no debe descartar el plan */ }
+
+    var t = null;
+    try {
+      t = localStorage.getItem(CLAVE);
+    } catch (e) {
+      avisoRecuperacion = 'No se ha podido acceder al almacenamiento local para recuperar el borrador anterior.';
+      return null;
+    }
+    if (!t) { return null; }
+    try {
+      var recuperado = Modelo.desdeJSON(t);
+      Modelo.comprobar(recuperado);
+      return recuperado;
+    } catch (e) {
+      try { localStorage.setItem(CLAVE_CORRUPTO, t); } catch (e2) {}
+      avisoRecuperacion = 'El borrador guardado estaba dañado y no se pudo abrir. Se ha iniciado un plan vacío (se conserva copia del texto anterior en el almacenamiento local).';
+      return null;
+    }
   }
 
   var estadoTimer = null;
@@ -316,16 +359,33 @@
     si.focus({ preventScroll: !!arriba });
   }
 
+  function actualizarMarcaTablas(d) {
+    if (!d || !d.x_pgd || !d.dmp) { return; }
+    var maxT = Number(d.x_pgd.x_ultimo_t) || 0;
+    (d.dmp.dataset || []).forEach(function (c) {
+      (c.x_tablas || []).forEach(function (t) {
+        var mt = /^T(\d+)$/.exec(t.id || '');
+        if (mt) { maxT = Math.max(maxT, parseInt(mt[1], 10)); }
+      });
+    });
+    d.x_pgd.x_ultimo_t = maxT;
+  }
+
   function eliminarConjunto(c, anfitrion, alTerminar) {
     var id = c.dataset_id.identifier;
     function hazlo() {
+      actualizarMarcaTablas(doc);
       var i = doc.dmp.dataset.indexOf(c);
       if (i >= 0) { doc.dmp.dataset.splice(i, 1); }
+      var nuevosAbiertos = {};
       doc.dmp.dataset.forEach(function (conjunto, indice) {
-        conjunto.dataset_id.identifier = 'CD' + (indice + 1);
+        var previo = conjunto.dataset_id.identifier;
+        var nuevo = 'CD' + (indice + 1);
+        conjunto.dataset_id.identifier = nuevo;
+        if (temaAbierto[previo]) { nuevosAbiertos[nuevo] = true; }
       });
+      temaAbierto = nuevosAbiertos;
       doc.x_pgd.x_ultimo_cd = doc.dmp.dataset.length;
-      delete temaAbierto[id];
       /* Igual que al borrar una sola tabla: los enlaces que apuntaban a
          las tablas de este conjunto dejan de apuntar a nada. Si se
          quedaran, señalarían a un identificador que ya no existe. */
@@ -494,7 +554,8 @@
   function bloqueConjunto(c, t, tema) {
     var id = c.dataset_id.identifier;
     var abierto = !!temaAbierto[id];
-    var hechos = t.conjunto.filter(function (f) { return String(c[f.k] || '').trim(); }).length;
+    var visibles = t.conjunto.filter(function (f) { return Modelo.campoVisible(f, c); });
+    var hechos = visibles.filter(function (f) { return String(c[f.k] || '').trim(); }).length;
 
     var caja = el('section', 'nivel' + (abierto ? ' abierto' : ''));
     caja.id = 'bloque-' + id;
@@ -505,8 +566,8 @@
     cab.appendChild(el('span', 'flecha'));
     cab.appendChild(el('span', 'cod', id));
     cab.appendChild(el('span', 'nivel-t', c.title || 'sin nombre'));
-    var cuenta = el('span', 'nivel-estado' + (hechos === t.conjunto.length ? ' completo' : ''),
-      hechos + ' de ' + t.conjunto.length);
+    var cuenta = el('span', 'nivel-estado' + (hechos === visibles.length ? ' completo' : ''),
+      hechos + ' de ' + visibles.length);
     cuenta.dataset.cuenta = 'tema';
     cuenta.dataset.tema = tema;
     cuenta.dataset.conjunto = id;
@@ -521,11 +582,7 @@
 
     var cuerpo = el('div', 'nivel-cuerpo');
     t.conjunto.forEach(function (f) {
-      /* la justificación solo tiene sentido si el conjunto no es abierto */
-      if (tema === 'comparticion' && f.k === 'x_justificacion' &&
-          (c.x_destino === 'open' || !c.x_destino)) { return; }
-      /* y el alcance del permiso, solo si hay algo que amparar */
-      if (tema === 'legal' && f.k === 'x_alcance' && c.x_base_legal === 'no-personal') { return; }
+      if (!Modelo.campoVisible(f, c)) { return; }
       /* Solo un desplegable repinta el bloque, porque puede mostrar u
          ocultar campos. Un campo de texto no: repintar en cada tecla
          destruía el propio campo y se perdía el foco tras la primera
@@ -620,8 +677,9 @@
       var r;
       if (e.dataset.cuenta === 'tema') {
         var t = Modelo.TEMAS[e.dataset.tema];
-        var h = t.conjunto.filter(function (f) { return String(c[f.k] || '').trim(); }).length;
-        r = { hechos: h, total: t.conjunto.length, texto: h + ' de ' + t.conjunto.length };
+        var vis = t.conjunto.filter(function (f) { return Modelo.campoVisible(f, c); });
+        var h = vis.filter(function (f) { return String(c[f.k] || '').trim(); }).length;
+        r = { hechos: h, total: vis.length, texto: h + ' de ' + vis.length };
       } else {
         var n = Modelo.NIVELES.filter(function (x) { return String(x.id) === e.dataset.nivel; })[0];
         var est = Modelo.nivelHecho(c, n.id);
@@ -1009,6 +1067,7 @@
 
   function cajaTabla(c, t) {
     var caja = el('section', 'tabla-caja');
+    caja.dataset.tablaId = t.id;
 
     var cab = el('div', 'tabla-cab');
     cab.appendChild(el('span', 'cod', t.id));
@@ -1024,6 +1083,7 @@
     bq.setAttribute('aria-label', 'Quitar la tabla ' + t.id);
     bq.addEventListener('click', function () {
       function hazlo() {
+        actualizarMarcaTablas(doc);
         var i = c.x_tablas.indexOf(t);
         if (i >= 0) { c.x_tablas.splice(i, 1); }
         /* y los enlaces que apuntaban a ella dejan de apuntar a nada */
@@ -1120,8 +1180,10 @@
     ba.addEventListener('click', function () {
       t.columnas.push(Modelo.columnaNueva());
       cambiado(true);
-      var campos = document.querySelectorAll('#panel .columna-fila input');
-      if (campos.length) { campos[campos.length - 3].focus(); }
+      var cajaTablaAct = document.querySelector('#panel .tabla-caja[data-tabla-id="' + t.id + '"]');
+      var campos = (cajaTablaAct || $('#panel')).querySelectorAll('.columna-fila input');
+      if (campos.length >= 2) { campos[campos.length - 2].focus(); }
+      else if (campos.length) { campos[campos.length - 1].focus(); }
     });
     cab.appendChild(ba);
     caja.appendChild(cab);
@@ -1258,7 +1320,7 @@
              los archivos». Y el decodificador nunca falla, de modo que un
              JPEG entraría como nombres de columna si no se mira antes. Un
              fichero de texto no lleva bytes de control. */
-          if (/[ --]/.test(crudo)) {
+          if (/[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(crudo)) {
             return decir('«' + f.name + '» no es un fichero de texto: parece binario ' +
               '(una imagen, un PDF o una hoja de cálculo). Expórtelo antes a CSV.', true);
           }
@@ -1446,16 +1508,54 @@
     decir('El ejemplo es ahora su borrador. Sustituya los datos por los de su proyecto; lo que no le sirva, bórrelo.');
   }
 
+  function planTieneContenido(d) {
+    if (!d || !d.dmp) { return false; }
+    var dm = d.dmp, xp = d.x_pgd || {};
+    if (xp.ejemplo) { return true; }
+    if (String(dm.title || '').trim() || String(dm.description || '').trim()) { return true; }
+    if (dm.dataset && dm.dataset.length) { return true; }
+    if (dm.dmp_id && String(dm.dmp_id.identifier || '').trim()) { return true; }
+    if (dm.contact) {
+      if (String(dm.contact.name || '').trim() || String(dm.contact.mbox || '').trim()) { return true; }
+      if (dm.contact.contact_id && String(dm.contact.contact_id.identifier || '').trim()) { return true; }
+    }
+    if (Array.isArray(dm.project)) {
+      var hayProj = dm.project.some(function (pr) {
+        if (!pr) { return false; }
+        if (String(pr.title || '').trim() || String(pr.description || '').trim() ||
+            String(pr.start || '').trim() || String(pr.end || '').trim()) { return true; }
+        return Array.isArray(pr.funding) && pr.funding.some(function (fu) {
+          return fu && (String(fu.name || '').trim() || String(fu.funding_status || '').trim() ||
+            (fu.grant_id && String(fu.grant_id.identifier || '').trim()));
+        });
+      });
+      if (hayProj) { return true; }
+    }
+    var ignorar = {
+      version: true, fecha_version: true, estado: true, minima: true, maxima: true,
+      fecha_minima: true, sello: true, historial: true,
+      x_ultimo_cd: true, x_ultimo_t: true, x_claves_locales: true, ejemplo: true
+    };
+    return Object.keys(xp).some(function (k) {
+      if (ignorar[k]) { return false; }
+      var v = xp[k];
+      if (Array.isArray(v)) { return v.length > 0; }
+      return String(v == null ? '' : v).trim() !== '';
+    });
+  }
+
   /* Empezar de cero. Si el plan actual no tiene nada, no pregunta. */
   function empezarNuevo() {
     function hazlo() {
       guardarBorrador();
       doc = Modelo.documentoNuevo();
+      deshacerVersion = null;
+      temaAbierto = {};
       irA('portada', null);
       guardarBorrador();
       decir('Plan nuevo.');
     }
-    if (!doc.dmp.title && !doc.dmp.dataset.length && !doc.x_pgd.ejemplo) { return hazlo(); }
+    if (!planTieneContenido(doc)) { return hazlo(); }
     confirmar($('#panel'),
       doc.x_pgd.ejemplo
         ? 'Se descartará el plan de ejemplo y se empezará uno vacío.'
@@ -1519,29 +1619,34 @@
     fv.appendChild(va);
     /* Subir la versión pide confirmación, y queda un botón para deshacer
        mientras no se exporte: equivocarse de número no debe ser
-       irreversible. */
+       irreversible. Si ya hay una versión cerrada (`minima`), las dos
+       únicas salidas válidas son su siguiente menor o su siguiente mayor,
+       de modo que no se puedan saltar números ni bloquear la exportación. */
     function botonSubir(mayor) {
-      var nueva = Modelo.subirVersion(doc.x_pgd.version, mayor);
+      var baseVer = doc.x_pgd.minima || doc.x_pgd.version;
+      var nueva = Modelo.subirVersion(baseVer, mayor);
       var b = el('button', null, '→ v' + nueva);
       b.type = 'button';
+      if (doc.x_pgd.version === nueva) { b.disabled = true; }
       b.title = mayor
         ? 'Cambia una decisión ya comunicada: hay que avisar al comité, al financiador o a los socios'
         : 'Se ha rellenado un hueco o precisado una cifra, pero ninguna decisión cambia';
       b.addEventListener('click', function () {
         confirmar(ver,
-          'Se pasará de la versión ' + doc.x_pgd.version + ' a la ' + nueva + '. ' +
+          'Se fijará la versión en ' + nueva + ' (desde la ' + doc.x_pgd.version + '). ' +
           (mayor
             ? 'Sube el primer número: indica que cambia una decisión ya comunicada y que hay que avisar al comité, al financiador o a los socios.'
             : 'Sube el segundo número: indica que se ha completado o precisado algo sin cambiar ninguna decisión.'),
           'Pasar a la versión ' + nueva,
           function () {
-            deshacerVersion = {
-              doc: doc, nueva: nueva,
-              antes: {
-                version: doc.x_pgd.version, fecha_version: doc.x_pgd.fecha_version,
-                estado: doc.x_pgd.estado, minima: doc.x_pgd.minima, sello: doc.x_pgd.sello
-              }
-            };
+            var antesOrig = (deshacerVersion && deshacerVersion.doc === doc && deshacerVersion.antes)
+              ? deshacerVersion.antes
+              : {
+                  version: doc.x_pgd.version, fecha_version: doc.x_pgd.fecha_version,
+                  estado: doc.x_pgd.estado, minima: doc.x_pgd.minima, maxima: doc.x_pgd.maxima,
+                  sello: doc.x_pgd.sello
+                };
+            deshacerVersion = { doc: doc, nueva: nueva, antes: antesOrig };
             doc.x_pgd.version = nueva;
             doc.x_pgd.fecha_version = Modelo.hoy();
             doc.x_pgd.estado = 'abierta';
@@ -1563,8 +1668,9 @@
       bd.style.marginTop = '8px';
       bd.addEventListener('click', function () {
         Object.keys(ant).forEach(function (k) { doc.x_pgd[k] = ant[k]; });
+        var selloIntacto = ant.estado === 'cerrada' && Modelo.selloCorrecto(doc) === true;
         deshacerVersion = null;
-        cambiado(true);
+        cambiado(true, selloIntacto);
         decir('Se ha vuelto a la versión ' + ant.version + '.');
       });
       ver.appendChild(bd);
@@ -1904,15 +2010,18 @@
   function cargarFichero(file) {
     var lector = new FileReader();
     var esPDF = /\.pdf$/i.test(file.name) || file.type === 'application/pdf';
-    lector.onload = function () {
+    lector.onload = async function () {
       try {
-        var entrante = esPDF ? PDF.importar(lector.result)
+        var entrante = esPDF ? await PDF.importar(lector.result)
                     : Modelo.desdeJSON(new TextDecoder('utf-8').decode(new Uint8Array(lector.result)));
+        /* Validar antes de preguntar o reemplazar `doc`: evita dejar un
+           documento roto en memoria que se guarde al cerrar la ventana. */
+        Modelo.comprobar(entrante);
 
         /* Antes de sustituir el plan se guarda el borrador activo. Si el
            fichero pertenece a un proyecto ya editado, se recuperará su
            copia local más reciente al aplicar el cambio. */
-        if (!doc.dmp.title && !doc.dmp.dataset.length && !doc.x_pgd.ejemplo) { return aplicar(); }
+        if (!planTieneContenido(doc)) { return aplicar(); }
         confirmar($('#panel'),
           'Se abrirá «' + file.name + '». El borrador actual se guarda localmente y, si tiene título o identificador, ' +
           'sus cambios más recientes se recuperarán al volver a abrir ese proyecto.',
@@ -1922,47 +2031,62 @@
       }
 
       function aplicar() {
-        guardarBorrador();
-        var recuperadoLocal = false;
-        var clave = clavePlan(entrante);
-        if (clave) {
-          try {
-            var planes = JSON.parse(localStorage.getItem(PLANES) || '{}');
-            var serializado = planes[clave];
-            if (serializado) {
-              var local = Modelo.desdeJSON(serializado);
-              if (String(local.dmp.modified || '') >= String(entrante.dmp.modified || '')) {
-                entrante = local;
-                recuperadoLocal = true;
+        var anterior = doc;
+        try {
+          guardarBorrador();
+          var recuperadoLocal = false;
+          var clave = clavePlan(entrante);
+          if (clave) {
+            try {
+              var planes = leerPlanesLocales();
+              var serializado = planes[clave];
+              if (serializado) {
+                var local = Modelo.desdeJSON(serializado);
+                Modelo.comprobar(local);
+                if (String(local.dmp.modified || '') >= String(entrante.dmp.modified || '')) {
+                  entrante = local;
+                  recuperadoLocal = true;
+                }
               }
+            } catch (e) {
+              console.error(e);
+              decir('No se han podido recuperar los cambios locales de este proyecto: ' + (e.message || e), true);
             }
-          } catch (e) {
-            console.error(e);
-            decir('No se han podido recuperar los cambios locales de este proyecto: ' + (e.message || e), true);
           }
-        }
-        doc = entrante;
+          doc = entrante;
+          deshacerVersion = null;
+          temaAbierto = {};
 
-        var sello = Modelo.selloCorrecto(doc);
-        var cerrada = doc.x_pgd.estado === 'cerrada';
-        if (cerrada) { doc.x_pgd.minima = doc.x_pgd.version; }
+          var sello = Modelo.selloCorrecto(doc);
+          var cerrada = doc.x_pgd.estado === 'cerrada';
+          if (cerrada) {
+            doc.x_pgd.minima = doc.x_pgd.version;
+            if (!doc.x_pgd.fecha_minima && doc.x_pgd.fecha_version) {
+              doc.x_pgd.fecha_minima = doc.x_pgd.fecha_version;
+            }
+          }
 
-        irA('portada', null);
-        guardarBorrador();
+          irA('portada', null);
+          guardarBorrador();
 
-        if (recuperadoLocal) {
-          decir('Se han recuperado los cambios locales más recientes de «' +
-            (doc.dmp.title || 'este proyecto') + '».');
-        } else if (sello === false) {
-          decir('Atención: el contenido de este plan no coincide con su sello. Se ha modificado fuera del editor después de cerrarlo.', true);
-        } else if (cerrada) {
-          decir('Plan recuperado: ' + (doc.dmp.title || 'sin título') + ' · ' +
-                doc.dmp.dataset.length + ' conjuntos. La versión ' + doc.x_pgd.version +
-                ' está cerrada: para exportar de nuevo hay que subir el número.');
-        } else {
-          decir('Plan recuperado: ' + (doc.dmp.title || 'sin título') +
-                ' · borrador de la versión ' + doc.x_pgd.version + ' · ' +
-                doc.dmp.dataset.length + ' conjuntos');
+          if (recuperadoLocal) {
+            decir('Se han recuperado los cambios locales más recientes de «' +
+              (doc.dmp.title || 'este proyecto') + '».');
+          } else if (sello === false) {
+            decir('Atención: el contenido de este plan no coincide con su sello. Se ha modificado fuera del editor después de cerrarlo.', true);
+          } else if (cerrada) {
+            decir('Plan recuperado: ' + (doc.dmp.title || 'sin título') + ' · ' +
+                  doc.dmp.dataset.length + ' conjuntos. La versión ' + doc.x_pgd.version +
+                  ' está cerrada: para exportar de nuevo hay que subir el número.');
+          } else {
+            decir('Plan recuperado: ' + (doc.dmp.title || 'sin título') +
+                  ' · borrador de la versión ' + doc.x_pgd.version + ' · ' +
+                  doc.dmp.dataset.length + ' conjuntos');
+          }
+        } catch (e) {
+          doc = anterior;
+          pintarBarra(); pintarIndice(); pintarPanel();
+          decir('No se ha podido abrir ese fichero: ' + (e.message || e), true);
         }
       }
     };
@@ -1974,11 +2098,10 @@
 
   function iniciar() {
     doc = recuperarBorrador() || Modelo.documentoNuevo();
-    $('#titulo-barra').textContent = doc.dmp.title || 'Plan de gestión de datos';
-    pintarBarra();
-    pintarIndice();
-    pintarPanel();
 
+    /* Los manejadores de la barra se registran ANTES del primer pintado:
+       así un error inesperado al dibujar un borrador antiguo nunca deja
+       bloqueados los botones Nuevo o Abrir. */
     $('#b-revision').addEventListener('click', function () { irA('revision', null); });
 
     /* Al salir de un campo de texto, o al cambiar un desplegable, se
@@ -1994,12 +2117,14 @@
         guardarBorrador();
         doc = Modelo.desdeJSON(JSON.stringify(window.EJEMPLO));
         doc.x_pgd.ejemplo = true;
+        deshacerVersion = null;
+        temaAbierto = {};
         irA('conjuntos', null);
         guardarBorrador();
         decir('Ejemplo cargado: PREVIA, con sus siete conjuntos de datos.');
       }
       if (doc.x_pgd.ejemplo) { return irA('conjuntos', null); }
-      if (!doc.dmp.title && !doc.dmp.dataset.length) { return cargar(); }
+      if (!planTieneContenido(doc)) { return cargar(); }
       confirmar($('#panel'), 'Se cargará el plan de ejemplo. El borrador actual se guardará localmente y podrá recuperarse al volver a abrir un fichero de ese proyecto si tiene título o identificador.',
         'Cargar el ejemplo', cargar, true);
     });
@@ -2044,6 +2169,23 @@
     });
 
     window.addEventListener('beforeunload', guardarBorrador);
+
+    try {
+      $('#titulo-barra').textContent = doc.dmp.title || 'Plan de gestión de datos';
+      pintarBarra();
+      pintarIndice();
+      pintarPanel();
+    } catch (e) {
+      doc = Modelo.documentoNuevo();
+      pintarBarra();
+      pintarIndice();
+      pintarPanel();
+      avisoRecuperacion = 'El borrador anterior tenía un formato incompatible y se ha iniciado un plan vacío.';
+    }
+    if (avisoRecuperacion) {
+      decir(avisoRecuperacion, true);
+      avisoRecuperacion = null;
+    }
   }
 
   if (document.readyState === 'loading') {
