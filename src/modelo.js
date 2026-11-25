@@ -1201,7 +1201,9 @@
   }
 
   function selloCorrecto(doc) {
-    if (!doc.x_pgd.sello) { return null; }          // no venía sellado
+    if (!doc.x_pgd.sello) {
+      return doc.x_pgd.estado === 'cerrada' ? false : null;
+    }
     return doc.x_pgd.sello === huella(contenidoParaSello(doc));
   }
 
