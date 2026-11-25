@@ -1,6 +1,6 @@
 {
   "name": "pgd-editor",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "description": "Editor de planes de gestión de datos sobre el modelo RDA",
   "scripts": {
